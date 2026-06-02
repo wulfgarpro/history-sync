@@ -17,15 +17,21 @@ alias zhsync="history_sync_pull && history_sync_push"
 CP() { command cp "$@"; }
 MV() { command mv "$@"; }
 RM() { command rm "$@"; }
+# Text-processing wrappers force C locale: macOS BSD tools abort with
+# "illegal byte sequence" / "towc: multibyte conversion failure" when fed
+# invalid UTF-8 (e.g. stray pastes in history, random bytes from urandom)
+# under en_US.UTF-8. All patterns in this plugin are pure ASCII, so byte-
+# mode is semantically identical. Doing it on the wrappers means callers
+# never have to remember it.
 TR() { LC_ALL=C command tr "$@"; }
-AWK() { command awk "$@"; }
+AWK() { LC_ALL=C command awk "$@"; }
 CAT() { command cat "$@"; }
 GIT() { command git "$@"; }
 GPG() { command gpg "$@"; }
-SED() { command sed "$@"; }
+SED() { LC_ALL=C command sed "$@"; }
 DATE() { command date "$@"; }
-FOLD() { command fold "$@"; }
-GREP() { command grep "$@"; }
+FOLD() { LC_ALL=C command fold "$@"; }
+GREP() { LC_ALL=C command grep "$@"; }
 HEAD() { command head "$@"; }
 PERL() { command perl "$@"; }
 SORT() { LC_ALL=C command sort "$@"; }
@@ -123,13 +129,13 @@ _squash_multiline_commands_in_files() {
 
 # Restore multi-line commands in the history file
 _restore_multiline_commands_in_file() {
-    # Filter unnecessary lines from the history file (Binary file ... matches)
-    # and save them in a separate file
-    GREP -v '^: [0-9]\{1,10\}:[0-9]\+;' "$ZSH_HISTORY_FILE" > "${TMP_FILE_1}"
-
-    # Filter out unnecessary lines and remove them from the original file
-    GREP -v -x -F -f "${TMP_FILE_1}" "$ZSH_HISTORY_FILE" > "${TMP_FILE_2}" && \
-        MV "${TMP_FILE_2}" "$ZSH_HISTORY_FILE"
+    # Drop any non-timestamp orphan lines and keep only proper history records.
+    # The previous two-pass grep approach (grep -v then grep -v -x -F -f) blew up
+    # with "grep: out of memory" when the squash step produced one very long
+    # line and BSD grep tried to load it as a fixed pattern. A single streaming
+    # awk pass has bounded memory and the same effect.
+    AWK '/^: [0-9]+:[0-9]+;/' "$ZSH_HISTORY_FILE" > "${TMP_FILE_2}" \
+        && MV "${TMP_FILE_2}" "$ZSH_HISTORY_FILE"
 
     # Replace the sequence of symbols by \n to restore multi-line commands
     SED "s/ ${NL_REPLACEMENT} /\n/g" "$ZSH_HISTORY_FILE" > "${TMP_FILE_1}" \
@@ -193,8 +199,10 @@ history_sync_pull() {
     [[ -o extendedhistory ]] && _squash_multiline_commands_in_files
 
     # Merge
+    # The AWK pattern must match the zsh extended history format: ": TIMESTAMP:DURATION;command"
+    # Using /^: [0-9]+:[0-9]+;/ to match only lines starting with the history timestamp
     CAT "$ZSH_HISTORY_FILE" "$ZSH_HISTORY_FILE_DECRYPT_NAME" | \
-      AWK '/:[0-9]/ { if(s) { print s } s=$0 } !/:[0-9]/ { s=s"\n"$0 } END { print s }' | \
+      AWK '/^: [0-9]+:[0-9]+;/ { if(s) { print s } s=$0; next } { s=s"\n"$0 } END { print s }' | \
       SORT -u > "$ZSH_HISTORY_FILE_MERGED_NAME"
     MV "$ZSH_HISTORY_FILE_MERGED_NAME" "$ZSH_HISTORY_FILE"
     RM  "$ZSH_HISTORY_FILE_DECRYPT_NAME"
@@ -203,10 +211,16 @@ history_sync_pull() {
     # Check if EXTENDED_HISTORY is enabled, and if so, restore multi-line
     # commands in the local history file
     [[ -o extendedhistory ]] && _restore_multiline_commands_in_file
-    # Strip trailing '\' if the next line is blank
-    SED -E -i '/\\$/ { N; s/\\+\n$/\n/ }' "$ZSH_HISTORY_FILE"
-    # Strip blank lines
-    SED -i '/^$/d' "$ZSH_HISTORY_FILE"
+    # Clean up spurious continuation markers and trailing backslashes before new entries
+    PERL -i -ne '
+        next if /^[\\[:space:]]*$/;
+        if (defined $prev) {
+            $prev =~ s/\\$// if $prev =~ /\\$/ && /^: \d+:\d+;/;
+            print $prev;
+        }
+        $prev = $_;
+        END { print $prev if defined $prev; }
+    ' "$ZSH_HISTORY_FILE"
 }
 
 # Encrypt and push current history to master
